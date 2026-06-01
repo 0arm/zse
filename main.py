@@ -380,18 +380,25 @@ def _open_ssh_client():
         )
         sys.exit(1)
 
+    key_path = os.path.expanduser(auth_info.get("private_key_path", "") or "")
+    key_present = bool(key_path) and os.path.isfile(key_path)
+
+    connect_kwargs = {
+        "hostname": server_info["address"],
+        "username": server_info["username"],
+        "port": int(server_info.get("port", 22)),
+        "passphrase": auth_info.get("passphrase") or None,
+        "allow_agent": True,
+        "look_for_keys": True,
+    }
+    if key_present:
+        connect_kwargs["key_filename"] = key_path
+
     try:
-        ssh_client.connect(
-            hostname=server_info["address"],
-            username=server_info["username"],
-            pkey=paramiko.Ed25519Key(
-                filename=os.path.expanduser(auth_info["private_key_path"])
-            ),
-            passphrase=auth_info.get("passphrase") or None,
-            port=int(server_info.get("port", 22)),
-        )
+        ssh_client.connect(**connect_kwargs)
+    except AuthenticationException:
+        _auth_failure(key_path, key_present)
     except (
-        AuthenticationException,
         SSHException,
         socket.error,
         socket.timeout,
@@ -402,6 +409,33 @@ def _open_ssh_client():
 
     print_status(Status.AUTHENTICATING, zid=server_info["username"])
     return ssh_client
+
+
+def _auth_failure(key_path, key_present):
+    """Print a clear hint about which auth methods were available, then exit."""
+    agent_sock = os.environ.get("SSH_AUTH_SOCK")
+    key_line = (
+        f"  Configured key: {key_path} ({'found' if key_present else 'not found'})"
+        if key_path
+        else "  Configured key: (none)"
+    )
+    agent_line = (
+        f"  SSH agent: {agent_sock}"
+        if agent_sock
+        else "  SSH agent: not detected (SSH_AUTH_SOCK unset)"
+    )
+    sys.stderr.write(
+        Fore.RED
+        + "Authentication failed.\n"
+        + Style.RESET_ALL
+        + f"{key_line}\n"
+        + f"{agent_line}\n\n"
+        + "Try one of:\n"
+        + "  - ssh-add <your key> (then re-run zse)\n"
+        + "  - forward your agent into this shell (ssh -A from a host that has the key)\n"
+        + "  - point private_key_path in ~/.zse/config.ini at a valid key file\n"
+    )
+    sys.exit(1)
 
 
 def ssh_connect(args):

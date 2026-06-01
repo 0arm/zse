@@ -130,14 +130,17 @@ class _DefaultRunGroup(click.RichGroup):
     context_settings={"help_option_names": ["-h", "--help"]},
 )
 @click.version_option(VERSION_NO, "-V", "--version")
-def cli():
+@click.pass_context
+def cli(ctx):
     """Submit work to UNSW CSE machines over SSH.
 
     Anything that isn't a known subcommand is treated as `run`, so
     `zse 6991 autotest lab08` is shorthand for `zse run 6991 autotest lab08`.
     """
     init()
-    check_configs()
+    # `config` manages the file itself — don't trigger interactive setup before it runs.
+    if ctx.invoked_subcommand != "config":
+        check_configs()
 
 
 @cli.command()
@@ -213,12 +216,72 @@ def shell(command, upload_dir, clear, force, exclude, verbose):
 
 
 @cli.command()
-def config():
-    """Open the zse config file in VS Code."""
+@click.option("--zid", default=None, help="zID (e.g. z5555555). Triggers non-interactive write.")
+@click.option(
+    "--key",
+    "key_path",
+    default=None,
+    help="Path to your SSH private key. Default: ~/.ssh/id_ed25519.",
+)
+@click.option("--passphrase", default=None, help="Key passphrase (blank if none).")
+@click.option(
+    "-f", "--force", is_flag=True, help="Overwrite an existing config without prompting."
+)
+def config(zid, key_path, passphrase, force):
+    """Open the zse config in VS Code, or write it non-interactively with --zid/--key.
+
+    \b
+    Examples:
+      zse config                            # open ~/.zse/config.ini in VS Code
+      zse config --zid z5555555             # non-interactive setup using defaults
+      zse config --zid z5555555 --key /run/secrets/cse_key --force
+    """
+    non_interactive = any(v is not None for v in (zid, key_path, passphrase))
+
+    if non_interactive:
+        if not zid:
+            click.echo(
+                Fore.RED + "Error: --zid is required for non-interactive setup." + Style.RESET_ALL,
+                err=True,
+            )
+            sys.exit(1)
+        if os.path.exists(CONFIG_PATH) and not force:
+            click.echo(
+                Fore.RED
+                + f"{CONFIG_PATH} already exists. Pass --force to overwrite."
+                + Style.RESET_ALL,
+                err=True,
+            )
+            sys.exit(1)
+        _write_config_file(
+            zid=zid,
+            key_path=key_path or "~/.ssh/id_ed25519",
+            passphrase=passphrase or "",
+        )
+        click.echo(Fore.GREEN + f"Config written to {CONFIG_PATH}" + Style.RESET_ALL)
+        return
+
     if not os.path.isfile(CONFIG_PATH):
         create_config()
     click.echo(CONFIG_PATH)
     subprocess.run(["code", CONFIG_PATH], check=False)
+
+
+def _write_config_file(zid, key_path, passphrase):
+    """Writes ~/.zse/config.ini with the given values."""
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    content = (
+        "[server]\n"
+        "address = login.cse.unsw.edu.au\n"
+        "port = 22\n"
+        f"username = {zid}\n"
+        "\n"
+        "[auth]\n"
+        f"private_key_path = {key_path}\n"
+        f"passphrase = {passphrase}\n"
+    )
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        f.write(content)
 
 
 @cli.command()
@@ -326,20 +389,8 @@ def create_config():
         click.echo(f"  Generate one: ssh-keygen -t ed25519 -f {key_path}")
         click.echo(f"  Copy it to CSE: ssh-copy-id {zid}@login.cse.unsw.edu.au")
 
-    config_content = (
-        "[server]\n"
-        "address = login.cse.unsw.edu.au\n"
-        "port = 22\n"
-        f"username = {zid}\n"
-        "\n"
-        "[auth]\n"
-        f"private_key_path = {key_path}\n"
-        f"passphrase = {passphrase}\n"
-    )
-
     try:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as config_file:
-            config_file.write(config_content)
+        _write_config_file(zid=zid, key_path=key_path, passphrase=passphrase)
     except (OSError, IOError) as e:
         click.echo(Fore.RED + f"Error writing config: {e}" + Style.RESET_ALL)
         sys.exit(1)

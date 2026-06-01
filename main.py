@@ -312,8 +312,13 @@ def purge(yes, verbose):
         finally:
             sftp.close()
 
+        size_bytes = _remote_dir_size_bytes(ssh_client, target)
+        size_label = _fmt_size(size_bytes)
+
         if entries:
-            click.echo(f"Found {len(entries)} item(s) in {display_target}:")
+            click.echo(
+                f"Found {len(entries)} item(s) ({size_label}) in {display_target}:"
+            )
             for entry in entries:
                 click.echo(f"  {Fore.YELLOW}~/{target}/{entry}{Style.RESET_ALL}")
         else:
@@ -334,9 +339,41 @@ def purge(yes, verbose):
             )
             sys.exit(1)
 
-        click.echo(Fore.GREEN + f"\nPurged {display_target}." + Style.RESET_ALL)
+        click.echo(
+            Fore.GREEN
+            + f"\nPurged {display_target} ({size_label} cleared)."
+            + Style.RESET_ALL
+        )
     finally:
         ssh_client.close()
+
+
+def _remote_dir_size_bytes(ssh_client, path):
+    """Returns total size of `path` on the remote in bytes, or None if unknown."""
+    _stdin, stdout, _stderr = ssh_client.exec_command(
+        f"du -sb {shlex.quote(path)} 2>/dev/null"
+    )
+    output = stdout.read().decode(errors="replace").strip()
+    if not output:
+        return None
+    try:
+        return int(output.split()[0])
+    except (ValueError, IndexError):
+        return None
+
+
+def _fmt_size(n_bytes):
+    if n_bytes is None:
+        return "size unknown"
+    if n_bytes < 1024:
+        return f"{n_bytes} B"
+    kb = n_bytes / 1024
+    if kb < 1024:
+        return f"{kb:.1f} KB"
+    mb = kb / 1024
+    if mb < 1024:
+        return f"{mb:.1f} MB"
+    return f"{mb / 1024:.2f} GB"
 
 
 def check_configs():

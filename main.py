@@ -3,6 +3,7 @@ Useful for autotests and lab submissions
 """
 
 import os
+import hashlib
 import secrets
 import sys
 import re
@@ -526,6 +527,62 @@ def _auth_failure(key_path, key_present):
     sys.exit(1)
 
 
+def _project_token():
+    """Stable per-cwd hash used as the remote workspace name.
+
+    Same local directory → same remote dir, so rsync can do incremental syncs
+    across runs. Truncated SHA-256 is plenty (we only need uniqueness across a
+    student's own projects, not a cryptographic guarantee).
+    """
+    cwd = os.path.realpath(os.getcwd())
+    return hashlib.sha256(cwd.encode()).hexdigest()[:10]
+
+
+def _rsync_ssh_arg(server_info, auth_info):
+    """Builds the `-e ssh ...` arg for rsync, matching our key + port config."""
+    port = str(server_info.getint("port", fallback=22))
+    parts = ["ssh", "-p", port, "-o", "StrictHostKeyChecking=accept-new"]
+    key_path = os.path.expanduser(auth_info.get("private_key_path", "") or "")
+    if key_path and os.path.isfile(key_path):
+        parts.extend(["-i", key_path])
+    # Otherwise system ssh falls back to the agent / default key search,
+    # matching the paramiko side of the auth flow.
+    return shlex.join(parts)
+
+
+def _rsync_excludes(args):
+    excludes = ["--exclude=.git", "--exclude=.*", "--exclude=_*"]
+    if args.exclude:
+        for pat in re.split(r"[,\s]+", args.exclude.strip()):
+            if pat:
+                excludes.append(f"--exclude={pat}")
+    return excludes
+
+
+def _rsync_upload(args, local_dir, remote_dir):
+    """Sync local_dir → remote_dir via rsync. Returns the rsync exit code."""
+    config = configparser.ConfigParser(inline_comment_prefixes="#")
+    config.read(CONFIG_PATH)
+    server_info = config["server"]
+    auth_info = config["auth"]
+    user = server_info["username"]
+    host = server_info["address"]
+
+    cmd = ["rsync", "-az", "--delete"]
+    if args.verbose:
+        cmd.append("-v")
+    cmd.extend(["-e", _rsync_ssh_arg(server_info, auth_info)])
+    cmd.extend(_rsync_excludes(args))
+    cmd.extend([
+        f"{os.path.realpath(local_dir).rstrip('/')}/",
+        f"{user}@{host}:{remote_dir.rstrip('/')}/",
+    ])
+
+    if args.verbose:
+        click.echo("$ " + shlex.join(cmd))
+    return subprocess.call(cmd)
+
+
 def ssh_connect(args):
     """Sets up SSH connection and dispatches the command."""
     ssh_client = _open_ssh_client()
@@ -548,48 +605,46 @@ def read_command(args, ssh_client):
 
 
 def execute_user_command(ssh_client, args, s=None):
-    """Executes the user's command in the remote shell (for non pipe option)"""
-    if args.clear:
-        if args.verbose:
-            print(f"Clearing remote directory {REMOTE_DIR}")
-        _stdin, stdout, _stderr = ssh_client.exec_command(f"rm -r {REMOTE_DIR}")
-        exit_code = stdout.channel.recv_exit_status()
-        while exit_code != 0:
-            try:
-                if args.verbose:
-                    print(f"Command failed with exit code {exit_code}. Retrying...")
-                _stdin, stdout, _stderr = ssh_client.exec_command(f"rm -r {REMOTE_DIR}")
-                exit_code = stdout.channel.recv_exit_status()
-            except KeyboardInterrupt:
-                print_err_msg(Error.REMOVAL)
-
-    _stdin, stdout, _stderr = ssh_client.exec_command(f"test -d {REMOTE_DIR}")
-    exit_status = stdout.channel.recv_exit_status()
-
-    if not exit_status == 0:
-        ssh_client.exec_command(f"mkdir -m {700} -p {REMOTE_DIR}")
-        if args.verbose:
-            print(f"Directory '{REMOTE_DIR}' created with permissions {700}.")
+    """Executes the user's command in the remote shell."""
+    parent = REMOTE_DIR.rstrip("/")
+    # Ensure ~/.zse exists with sane perms (rsync won't create the parent for us).
+    _stdin, stdout, _stderr = ssh_client.exec_command(
+        f"mkdir -m 700 -p {shlex.quote(parent)}"
+    )
+    stdout.channel.recv_exit_status()
 
     print_status(Status.SFTP)
     sftp = ssh_client.open_sftp()
     local_dir = args.dir if args.dir else "./"
 
-    remote_dir = os.path.join(REMOTE_DIR, secrets.token_hex(4))
-
     if args.local:
+        # fetch: ephemeral temp workspace, sftp-based download afterwards.
+        remote_dir = os.path.join(parent, secrets.token_hex(4))
         run_and_download(sftp, remote_dir, ssh_client, args)
     else:
+        # run / shell: stable per-cwd workspace so rsync can do incremental syncs.
+        remote_dir = os.path.join(parent, _project_token())
+        if args.clear:
+            if args.verbose:
+                print(f"Clearing remote directory {remote_dir}")
+            _stdin, stdout, _stderr = ssh_client.exec_command(
+                f"rm -rf {shlex.quote(remote_dir)}"
+            )
+            stdout.channel.recv_exit_status()
         upload_and_run(sftp, local_dir, remote_dir, ssh_client, args)
 
 
 def upload_and_run(sftp, local_dir, remote_dir, ssh_client, args, *, s=None):
-    """Uploads local files and runs user command"""
+    """Syncs local files via rsync, then runs the user command (or shell)."""
     if args.verbose:
-        print(f"Files will be uploaded to: {remote_dir}")
+        print(f"Files will be synced to: {remote_dir}")
 
-    sftp.mkdir(remote_dir)
-    sftp_recursive_put(sftp, local_path=local_dir, remote_path=remote_dir, args=args)
+    rc = _rsync_upload(args, local_dir, remote_dir)
+    if rc != 0:
+        sys.stderr.write(
+            Fore.RED + f"\nrsync failed (exit {rc}). Aborting.\n" + Style.RESET_ALL
+        )
+        sys.exit(rc)
     print_status(Status.SYNCING)
 
     if not args.interactive:
@@ -612,14 +667,11 @@ def upload_and_run(sftp, local_dir, remote_dir, ssh_client, args, *, s=None):
         except KeyboardInterrupt:
             pass
 
-        ssh_client.exec_command(f"rm -rf ~/{shlex.quote(remote_dir)}")
-        if args.verbose:
-            print(f"Cleared remote directory {remote_dir}")
-
+        # Stable per-cwd dir stays put — next run will rsync only the diff.
         ssh_client.close()
         sys.exit(0)
 
-    # --- New -p behavior: system ssh -t session ---
+    # --- Interactive shell: system ssh -t session ---
     try:
         sftp.close()
     except Exception:
@@ -638,12 +690,11 @@ def upload_and_run(sftp, local_dir, remote_dir, ssh_client, args, *, s=None):
     port = str(server_info.getint("port", fallback=22))
 
     remote_cmd = (
-        shlex.join(["cd", remote_dir])  # cd into temp dir
+        shlex.join(["cd", remote_dir])  # cd into per-project dir
         + (
             (" && " + " ".join(args.command)) if args.command else ""
-        )  # run user command
-        + "; bash; "  # launch shell
-        + " ".join(["rm", "-rf", "~/" + shlex.quote(remote_dir)])  # delete temp dir
+        )
+        + "; bash"  # launch shell, keep workspace for next sync
     )
 
     ssh_cmd = ["ssh", "-t", "-p", port, f"{user}@{host}", remote_cmd]
@@ -900,7 +951,7 @@ def create_status_printer():
         elif status_num == Status.AUTHENTICATING:
             sys.stdout.write(f"Authenticated as: \033[3;32m{zid}\033[0m\n")
         elif status_num == Status.SFTP:
-            sys.stdout.write("Establishing SFTP connection\033[0m\n")
+            sys.stdout.write("Preparing remote workspace\033[0m\n")
         elif status_num == Status.SYNCING:
             sys.stdout.write("Synced local files to remote\n")
         elif status_num == Status.SENT:

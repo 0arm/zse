@@ -583,6 +583,54 @@ def _rsync_upload(args, local_dir, remote_dir):
     return subprocess.call(cmd)
 
 
+def _rsync_download(args, remote_dir, local_dir):
+    """Sync remote_dir → local_dir via rsync. Returns the rsync exit code.
+
+    Never passes --delete, so existing local files outside the fetch payload
+    can't be removed. Without --force, --ignore-existing means present local
+    files are also never overwritten.
+    """
+    config = configparser.ConfigParser(inline_comment_prefixes="#")
+    config.read(CONFIG_PATH)
+    server_info = config["server"]
+    auth_info = config["auth"]
+    user = server_info["username"]
+    host = server_info["address"]
+
+    cmd = ["rsync", "-az"]
+    if not args.force:
+        cmd.append("--ignore-existing")
+    if args.verbose:
+        cmd.append("-v")
+    cmd.extend(["-e", _rsync_ssh_arg(server_info, auth_info)])
+    cmd.extend([
+        f"{user}@{host}:{remote_dir.rstrip('/')}/",
+        f"{os.path.realpath(local_dir).rstrip('/')}/",
+    ])
+
+    if args.verbose:
+        click.echo("$ " + shlex.join(cmd))
+    return subprocess.call(cmd)
+
+
+def _validate_fetch_dest(local_dir):
+    """Refuse obviously dangerous fetch destinations (~, /, ~/.ssh, ~/.zse)."""
+    resolved = os.path.realpath(os.path.expanduser(local_dir))
+    blocked = {
+        os.path.realpath(os.path.expanduser("~")),
+        os.path.realpath(os.path.expanduser("~/.ssh")),
+        os.path.realpath(os.path.expanduser("~/.zse")),
+        "/",
+    }
+    if resolved in blocked:
+        sys.stderr.write(
+            Fore.RED
+            + f"Refusing to fetch into {resolved} — pick a subdirectory instead.\n"
+            + Style.RESET_ALL
+        )
+        sys.exit(1)
+
+
 def ssh_connect(args):
     """Sets up SSH connection and dispatches the command."""
     ssh_client = _open_ssh_client()
@@ -714,7 +762,9 @@ def upload_and_run(sftp, local_dir, remote_dir, ssh_client, args, *, s=None):
 
 
 def run_and_download(sftp, remote_dir, ssh_client, args):
-    """Runs remote command and downloads files from dir"""
+    """Runs the remote command, then rsyncs the resulting files back to local."""
+    local_dir = args.local if args.local else "./"
+    _validate_fetch_dest(local_dir)
 
     sftp.mkdir(remote_dir)
     ssh_client.exec_command("export TERM=xterm-256color")
@@ -722,18 +772,25 @@ def run_and_download(sftp, remote_dir, ssh_client, args):
     print_status(Status.SENT, command=" ".join(args.command))
     _stdin, stdout, stderr = ssh_client.exec_command(command, get_pty=True)
 
-    if args.local:
-        local_dir = args.local
-    else:
-        local_dir = "./"
-
     print_status(Status.OUTPUT)
     try:
         read_terminal(stdout, stderr)
     except KeyboardInterrupt:
         pass
 
-    download_dir(sftp, remote_dir, local_dir, args)
+    os.makedirs(os.path.expanduser(local_dir), exist_ok=True)
+    rc = _rsync_download(args, remote_dir, local_dir)
+    if rc != 0:
+        sys.stderr.write(
+            Fore.RED + f"\nrsync failed (exit {rc}). Aborting.\n" + Style.RESET_ALL
+        )
+        sys.exit(rc)
+    if not args.force and not args.verbose:
+        click.echo(
+            Style.DIM
+            + "  (skipped any pre-existing local files — use --force to overwrite)"
+            + Style.RESET_ALL
+        )
 
     ssh_client.exec_command(f"rm -rf ~/{shlex.quote(remote_dir)}")
     if args.verbose:

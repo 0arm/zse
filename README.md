@@ -70,6 +70,60 @@ You need an SSH keypair authorised on CSE before that works — expand below if 
 
 </details>
 
+<details>
+<summary><strong>Optional: persistent ssh-agent</strong> (only needed if your key has a passphrase, or you want <code>zse</code> to work inside Docker / dev containers)</summary>
+
+`zse` falls back to whatever `SSH_AUTH_SOCK` points at if your configured key file isn't present, so anything that gets your key into an agent makes `zse` "just work".
+
+**macOS — use the Keychain.** Add to `~/.ssh/config`:
+
+```
+Host *
+  AddKeysToAgent yes
+  UseKeychain yes
+  IdentityFile ~/.ssh/id_ed25519
+```
+
+Then load the key once — it survives reboots:
+
+```bash
+ssh-add --apple-use-keychain ~/.ssh/id_ed25519
+```
+
+**Linux / WSL.** If your desktop runs GNOME Keyring or KDE Wallet, it already handles this. Otherwise add to `~/.bashrc` or `~/.zshrc`:
+
+```bash
+if [ -z "$SSH_AUTH_SOCK" ]; then
+  eval "$(ssh-agent -s)" > /dev/null
+fi
+ssh-add -q ~/.ssh/id_ed25519 2>/dev/null
+```
+
+**Inside a Docker / dev container.** Forward the host's agent socket in:
+
+```bash
+# macOS Docker Desktop
+docker run -it \
+  -v /run/host-services/ssh-auth.sock:/ssh-agent \
+  -e SSH_AUTH_SOCK=/ssh-agent  my-image
+
+# Linux
+docker run -it \
+  -v $SSH_AUTH_SOCK:/ssh-agent \
+  -e SSH_AUTH_SOCK=/ssh-agent  my-image
+```
+
+The container doesn't need a copy of your key — `zse` (and plain `ssh`) talk to the forwarded agent.
+
+**Verify.**
+
+```bash
+ssh-add -l                          # lists the keys your agent holds
+ssh z5555555@login.cse.unsw.edu.au  # should connect with no prompt
+```
+
+</details>
+
 ## Usage
 
 ### Running commands on CSE

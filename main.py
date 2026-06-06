@@ -697,10 +697,14 @@ def upload_and_run(sftp, local_dir, remote_dir, ssh_client, args, *, s=None):
 
     if not args.interactive:
         ssh_client.exec_command("export TERM=xterm-256color")
+        # `give`, `give-crate`, `<course> give …` etc. all prompt for "yes" to
+        # confirm submission. exec_command doesn't forward our stdin, so auto-answer.
+        wants_give_bypass = any(
+            arg.split()[0].startswith("give") for arg in args.command if arg
+        )
         give_bypassed_user_cmd = (
-            ("yes | " + " ".join(args.command))
-            if args.command[0].split()[0]
-            in ("give",)  # add more stuff to auto bypass if needed
+            "yes | " + " ".join(args.command)
+            if wants_give_bypass
             else " ".join(args.command)
         )
         command = f'cd "{remote_dir}" && {give_bypassed_user_cmd}'

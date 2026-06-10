@@ -54,6 +54,15 @@ class Status(Enum):
     EXIT_STAT = 7
 
 
+# Stop parsing zse options at the first positional arg, so anything after the
+# command (e.g. `zse 6991 classrun -sturec`) is forwarded verbatim to the remote.
+# Leading flags (`zse run -v 6991 ...`) are still parsed as zse's own options.
+PASSTHROUGH_CONTEXT = {
+    "ignore_unknown_options": True,
+    "allow_interspersed_args": False,
+}
+
+
 def _common_options(f):
     """Flags shared by run/fetch/shell."""
     f = click.option(
@@ -90,7 +99,9 @@ def _common_options(f):
     return f
 
 
-def _build_args(*, command, interactive, local, upload_dir, clear, force, exclude, verbose):
+def _build_args(
+    *, command, interactive, local, upload_dir, clear, force, exclude, verbose, no_sync
+):
     return SimpleNamespace(
         command=list(command),
         interactive=interactive,
@@ -100,6 +111,7 @@ def _build_args(*, command, interactive, local, upload_dir, clear, force, exclud
         force=force,
         exclude=exclude,
         verbose=verbose,
+        nosync=no_sync,
     )
 
 
@@ -109,21 +121,26 @@ class _DefaultRunGroup(click.RichGroup):
     `zse 6991 autotest lab08` is shorthand for `zse run 6991 autotest lab08`.
     `zse 6991 fetch lab 00` is shorthand for `zse fetch 6991 fetch lab 00` —
     detected when the second positional arg is exactly `fetch`.
+
+    The target command is injected at the FRONT of the arg list (before any
+    flags), so leading zse options bind to it instead of the group:
+    `zse --dir blah 6991 autotest` -> `zse run --dir blah 6991 autotest`.
     """
 
-    COMMAND_ORDER = ["run", "fetch", "shell", "purge", "config"]
+    COMMAND_ORDER = ["run", "nosync", "fetch", "shell", "purge", "config"]
+    # Real group-level options — never treated as the start of a shorthand command.
+    GROUP_OPTS = {"-h", "--help", "-V", "--version"}
 
     def list_commands(self, ctx):
         ordered = [c for c in self.COMMAND_ORDER if c in self.commands]
         extras = sorted(c for c in self.commands if c not in self.COMMAND_ORDER)
         return ordered + extras
 
-    def resolve_command(self, ctx, args):
-        try:
-            return super().resolve_command(ctx, args)
-        except click.UsageError:
+    def parse_args(self, ctx, args):
+        if args and args[0] not in self.commands and args[0] not in self.GROUP_OPTS:
             target = "fetch" if len(args) >= 2 and args[1] == "fetch" else "run"
-            return target, self.commands[target], args
+            args = [target, *args]
+        return super().parse_args(ctx, args)
 
 
 @click.group(
@@ -144,7 +161,7 @@ def cli(ctx):
         check_configs()
 
 
-@cli.command()
+@cli.command(context_settings=PASSTHROUGH_CONTEXT)
 @_common_options
 @click.argument("command", nargs=-1, required=True)
 def run(command, upload_dir, clear, force, exclude, verbose):
@@ -161,11 +178,38 @@ def run(command, upload_dir, clear, force, exclude, verbose):
         force=force,
         exclude=exclude,
         verbose=verbose,
+        no_sync=False,
     )
     ssh_connect(args)
 
 
-@cli.command()
+@cli.command(context_settings=PASSTHROUGH_CONTEXT)
+@click.option("-v", "--verbose", is_flag=True, help="Enable verbose output.")
+@click.argument("command", nargs=-1, required=True)
+def nosync(command, verbose):
+    """Run COMMAND on the remote WITHOUT syncing local files.
+
+    Reuses the per-directory remote workspace from a previous `zse run`, so
+    nothing is uploaded. Useful for re-running against already-synced files,
+    or for commands that don't need your local files at all.
+
+    Example: zse nosync 6991 autotest lab08
+    """
+    args = _build_args(
+        command=command,
+        interactive=False,
+        local=False,
+        upload_dir="./",
+        clear=False,
+        force=False,
+        exclude=None,
+        verbose=verbose,
+        no_sync=True,
+    )
+    ssh_connect(args)
+
+
+@cli.command(context_settings=PASSTHROUGH_CONTEXT)
 @click.option(
     "--to",
     "download_dir",
@@ -190,11 +234,12 @@ def fetch(command, download_dir, upload_dir, clear, force, exclude, verbose):
         force=force,
         exclude=exclude,
         verbose=verbose,
+        no_sync=False,
     )
     ssh_connect(args)
 
 
-@cli.command()
+@cli.command(context_settings=PASSTHROUGH_CONTEXT)
 @_common_options
 @click.argument("command", nargs=-1, required=False)
 def shell(command, upload_dir, clear, force, exclude, verbose):
@@ -212,6 +257,7 @@ def shell(command, upload_dir, clear, force, exclude, verbose):
         force=force,
         exclude=exclude,
         verbose=verbose,
+        no_sync=False,
     )
     ssh_connect(args)
 
@@ -631,6 +677,28 @@ def _validate_fetch_dest(local_dir):
         sys.exit(1)
 
 
+def _unsafe_sync_source(local_dir):
+    """Return the resolved path if syncing from it would upload your whole home
+    dir / filesystem root, else None.
+
+    `zse` defaults to syncing the current directory, so running it from ~ (or a
+    parent of ~) would try to upload every file you own — almost always a
+    mistake.
+    """
+    resolved = os.path.realpath(os.path.expanduser(local_dir))
+    home = os.path.realpath(os.path.expanduser("~"))
+    sensitive = {
+        home,
+        os.path.realpath(os.path.expanduser("~/.ssh")),
+        os.path.realpath(os.path.expanduser("~/.zse")),
+    }
+    # resolved is "/" or home itself, or an ancestor of home (e.g. /Users).
+    is_ancestor_of_home = home == resolved or home.startswith(resolved + os.sep)
+    if resolved == "/" or resolved in sensitive or is_ancestor_of_home:
+        return resolved
+    return None
+
+
 def ssh_connect(args):
     """Sets up SSH connection and dispatches the command."""
     ssh_client = _open_ssh_client()
@@ -684,16 +752,42 @@ def execute_user_command(ssh_client, args, s=None):
 
 def upload_and_run(sftp, local_dir, remote_dir, ssh_client, args, *, s=None):
     """Syncs local files via rsync, then runs the user command (or shell)."""
-    if args.verbose:
-        print(f"Files will be synced to: {remote_dir}")
+    skip_sync = args.nosync
+    if not skip_sync:
+        unsafe = _unsafe_sync_source(local_dir)
+        if unsafe:
+            # Syncing your whole home dir is almost always a mistake — skip the
+            # upload but still run the command the user asked for.
+            sys.stderr.write(
+                Fore.YELLOW
+                + f"Not uploading {unsafe} — that would sync your whole home "
+                + "directory. Running without syncing.\n"
+                + Style.RESET_ALL
+                + "Use `zse nosync ...` to silence this, or run from / pass "
+                + "--dir a project folder to sync it.\n"
+            )
+            skip_sync = True
 
-    rc = _rsync_upload(args, local_dir, remote_dir)
-    if rc != 0:
-        sys.stderr.write(
-            Fore.RED + f"\nrsync failed (exit {rc}). Aborting.\n" + Style.RESET_ALL
+    if skip_sync:
+        # Skip the upload; just make sure the workspace exists so the `cd` into
+        # it (and any prior synced files) still works.
+        if args.verbose:
+            print(f"Skipping file sync; using {remote_dir}")
+        _stdin, stdout, _stderr = ssh_client.exec_command(
+            f"mkdir -m 700 -p {shlex.quote(remote_dir)}"
         )
-        sys.exit(rc)
-    print_status(Status.SYNCING)
+        stdout.channel.recv_exit_status()
+    else:
+        if args.verbose:
+            print(f"Files will be synced to: {remote_dir}")
+
+        rc = _rsync_upload(args, local_dir, remote_dir)
+        if rc != 0:
+            sys.stderr.write(
+                Fore.RED + f"\nrsync failed (exit {rc}). Aborting.\n" + Style.RESET_ALL
+            )
+            sys.exit(rc)
+        print_status(Status.SYNCING)
 
     if not args.interactive:
         ssh_client.exec_command("export TERM=xterm-256color")

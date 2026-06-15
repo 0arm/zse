@@ -127,7 +127,7 @@ class _DefaultRunGroup(click.RichGroup):
     `zse --dir blah 6991 autotest` -> `zse run --dir blah 6991 autotest`.
     """
 
-    COMMAND_ORDER = ["run", "nosync", "fetch", "shell", "purge", "config"]
+    COMMAND_ORDER = ["run", "nosync", "fetch", "shell", "shortcuts", "purge", "config"]
     # Real group-level options — never treated as the start of a shorthand command.
     GROUP_OPTS = {"-h", "--help", "-V", "--version"}
 
@@ -156,8 +156,9 @@ def cli(ctx):
     `zse 6991 autotest lab08` is shorthand for `zse run 6991 autotest lab08`.
     """
     init()
-    # `config` manages the file itself — don't trigger interactive setup before it runs.
-    if ctx.invoked_subcommand != "config":
+    # `config` manages the file itself, and `shortcuts` only emits shell aliases —
+    # neither needs an SSH config, so don't trigger interactive setup for them.
+    if ctx.invoked_subcommand not in ("config", "shortcuts"):
         check_configs()
 
 
@@ -329,6 +330,90 @@ def _write_config_file(zid, key_path, passphrase):
     )
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         f.write(content)
+
+
+# Sensible default set of UNSW CSE course codes. Override by passing your own.
+DEFAULT_COURSES = [
+    "1511", "1521", "1531", "2041", "2521",
+    "3121", "3141", "3231", "3331", "6991",
+    "9024", "9311", "9417", "9444",
+]
+# Marker block so re-running `--install` replaces the snippet instead of stacking.
+_SHORTCUTS_BEGIN = "# >>> zse shortcuts >>>"
+_SHORTCUTS_END = "# <<< zse shortcuts <<<"
+
+
+def _default_rc_path():
+    """Best-guess shell rc file from $SHELL. Returns (path, shell_name)."""
+    shell = os.path.basename(os.environ.get("SHELL", "")) or "zsh"
+    rc = {"zsh": "~/.zshrc", "bash": "~/.bashrc"}.get(shell, "~/.zshrc")
+    return os.path.expanduser(rc), shell
+
+
+@cli.command()
+@click.argument("courses", nargs=-1)
+@click.option(
+    "-i", "--install", is_flag=True,
+    help="Append the aliases to your shell rc file instead of printing them.",
+)
+@click.option(
+    "--rc", "rc_path", type=click.Path(), default=None,
+    help="Shell rc file to write to (default: ~/.zshrc or ~/.bashrc from $SHELL).",
+)
+def shortcuts(courses, install, rc_path):
+    """Print shell aliases so a bare course code calls zse.
+
+    With the aliases loaded, `6991 autotest lab08` runs
+    `zse 6991 autotest lab08`. These are shell aliases — zse can't intercept a
+    bare number itself, since your shell decides what to run before zse starts.
+
+    \b
+    Examples:
+      zse shortcuts                  # print default UNSW course aliases
+      zse shortcuts 6991 1521        # only the codes you pass
+      zse shortcuts --install        # append the defaults to your shell rc
+      eval "$(zse shortcuts)"        # load them in the current session
+    """
+    codes = list(courses) or DEFAULT_COURSES
+    bad = [c for c in codes if not c.isdigit()]
+    if bad:
+        click.echo(
+            Fore.RED + f"Error: course codes must be numeric: {', '.join(bad)}"
+            + Style.RESET_ALL,
+            err=True,
+        )
+        sys.exit(1)
+
+    alias_lines = [f"alias {c}='zse {c}'" for c in codes]
+
+    if not install:
+        click.echo("\n".join(alias_lines))
+        return
+
+    rc = os.path.expanduser(rc_path) if rc_path else _default_rc_path()[0]
+    block = "\n".join([_SHORTCUTS_BEGIN, *alias_lines, _SHORTCUTS_END]) + "\n"
+
+    existing = ""
+    if os.path.exists(rc):
+        with open(rc, encoding="utf-8") as f:
+            existing = f.read()
+
+    # Replace an existing managed block, otherwise append a fresh one.
+    if _SHORTCUTS_BEGIN in existing and _SHORTCUTS_END in existing:
+        head, _, rest = existing.partition(_SHORTCUTS_BEGIN)
+        _, _, tail = rest.partition(_SHORTCUTS_END)
+        new_content = head + block.rstrip("\n") + tail
+    else:
+        sep = "" if existing.endswith("\n") or not existing else "\n"
+        new_content = existing + sep + "\n" + block
+
+    with open(rc, "w", encoding="utf-8") as f:
+        f.write(new_content)
+
+    click.echo(
+        Fore.GREEN + f"Wrote {len(codes)} alias(es) to {rc}" + Style.RESET_ALL
+    )
+    click.echo(f"Reload with: source {rc}")
 
 
 @cli.command()

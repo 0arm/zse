@@ -7,6 +7,7 @@ import hashlib
 import secrets
 import sys
 import re
+import fnmatch
 import shutil
 import stat
 import configparser
@@ -25,8 +26,48 @@ from paramiko import (
 from colorama import init, Fore, Style
 
 REMOTE_DIR = ".zse/"
-IGNORE_DIRS = [".git"]
+IGNORE_DIRS = [
+    ".git",
+    "__pycache__",
+    "build",
+    "dist",
+    "node_modules",
+    "target",
+]
+IGNORE_GLOBS = [
+    "*.a",
+    "*.class",
+    "*.dll",
+    "*.dylib",
+    "*.exe",
+    "*.lib",
+    "*.o",
+    "*.obj",
+    "*.pdb",
+    "*.pyc",
+    "*.pyo",
+    "*.rlib",
+    "*.rmeta",
+    "*.so",
+    "*.so.*",
+    "a.out",
+]
 IGNORE_PREFIXES = ["_", "."]
+COMPILED_BINARY_MAGICS = (
+    b"\x7fELF",  # ELF executables and shared objects
+    b"\xce\xfa\xed\xfe",  # 32-bit Mach-O
+    b"\xfe\xed\xfa\xce",
+    b"\xcf\xfa\xed\xfe",  # 64-bit Mach-O
+    b"\xfe\xed\xfa\xcf",
+    b"\xca\xfe\xba\xbe",  # universal Mach-O / Java class
+    b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf",  # universal 64-bit Mach-O
+    b"\xbf\xba\xfe\xca",
+    b"MZ",  # PE / DOS executables
+    b"\x00asm",  # WebAssembly
+    b"BC\xc0\xde",  # LLVM bitcode
+    b"!<arch>\n",  # static-library archives
+)
 VERSION_NO = "2.0.0"
 CONFIG_DIR = os.path.expanduser("~/.zse")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.ini")
@@ -681,12 +722,88 @@ def _rsync_ssh_arg(server_info, auth_info):
     return shlex.join(parts)
 
 
-def _rsync_excludes(args):
+def _requested_excludes(args):
+    """Return the patterns supplied through --exclude."""
+    raw_excludes = getattr(args, "exclude", None)
+    if not raw_excludes:
+        return []
+    return [
+        pattern
+        for pattern in re.split(r"[,\s]+", raw_excludes.strip())
+        if pattern
+    ]
+
+
+def _is_default_ignored_name(name):
+    """Whether a single path component matches a built-in ignore rule."""
+    if name in IGNORE_DIRS:
+        return True
+    if any(name.startswith(prefix) for prefix in IGNORE_PREFIXES):
+        return True
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in IGNORE_GLOBS)
+
+
+def _is_compiled_binary(path):
+    """Detect compiled files even when they have no extension (for example a.out)."""
+    if os.path.islink(path) or not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "rb") as binary_file:
+            header = binary_file.read(8)
+    except OSError:
+        return False
+    return any(header.startswith(magic) for magic in COMPILED_BINARY_MAGICS)
+
+
+def _escape_rsync_pattern(path):
+    """Escape rsync wildcard characters in a literal project-relative path."""
+    escaped = path.replace("\\", "\\\\")
+    for character in "*?[]":
+        escaped = escaped.replace(character, f"\\{character}")
+    return escaped
+
+
+def _compiled_binary_excludes(local_dir):
+    """Build anchored rsync exclusions for extensionless compiled files."""
+    binary_excludes = []
+    source_root = os.path.realpath(local_dir)
+    for current_dir, dir_names, file_names in os.walk(source_root):
+        # Do not traverse directories rsync will ignore anyway. In particular,
+        # this keeps scanning a Rust project cheap even with a large target/.
+        dir_names[:] = sorted(
+            name for name in dir_names if not _is_default_ignored_name(name)
+        )
+        for file_name in sorted(file_names):
+            if _is_default_ignored_name(file_name):
+                continue
+            local_path = os.path.join(current_dir, file_name)
+            if not _is_compiled_binary(local_path):
+                continue
+            relative_path = os.path.relpath(local_path, source_root).replace(
+                os.sep, "/"
+            )
+            binary_excludes.append(
+                f"--exclude=/{_escape_rsync_pattern(relative_path)}"
+            )
+    return binary_excludes
+
+
+def _rsync_excludes(args, local_dir=None):
     excludes = ["--exclude=.git", "--exclude=.*", "--exclude=_*"]
-    if args.exclude:
-        for pat in re.split(r"[,\s]+", args.exclude.strip()):
-            if pat:
-                excludes.append(f"--exclude={pat}")
+    excludes.extend(
+        f"--exclude={directory}/"
+        for directory in IGNORE_DIRS
+        if directory != ".git"
+    )
+    excludes.extend(f"--exclude={pattern}" for pattern in IGNORE_GLOBS)
+    excludes.extend(
+        f"--exclude={pattern}" for pattern in _requested_excludes(args)
+    )
+    if local_dir is not None:
+        excludes.extend(_compiled_binary_excludes(local_dir))
+    # Supplement the safe defaults with each project's own generated-file
+    # rules. The '-' modifier treats every .gitignore entry as an exclusion.
+    excludes.append("--filter=:- .gitignore")
     return excludes
 
 
@@ -703,7 +820,7 @@ def _rsync_upload(args, local_dir, remote_dir):
     if args.verbose:
         cmd.append("-v")
     cmd.extend(["-e", _rsync_ssh_arg(server_info, auth_info)])
-    cmd.extend(_rsync_excludes(args))
+    cmd.extend(_rsync_excludes(args, local_dir))
     cmd.extend([
         f"{os.path.realpath(local_dir).rstrip('/')}/",
         f"{user}@{host}:{remote_dir.rstrip('/')}/",
@@ -1071,16 +1188,17 @@ def handle_file(sftp, item, remote_item_path, local_item_path, args):
 def should_ignore(path, args):
     """Helper function to determine what files/folders to ignore when syncing"""
     base_name = os.path.basename(path)
-    ignored_files = IGNORE_DIRS
-    if args.exclude:
-        try:
-            ignored_files = re.split(r"[,\s]+", args.exclude.strip())
-        except (KeyError, TypeError, ValueError):
+    if _is_default_ignored_name(base_name):
+        return True
+    if _is_compiled_binary(path):
+        return True
+    normalized_path = os.fspath(path).replace(os.sep, "/")
+    for pattern in _requested_excludes(args):
+        normalized_pattern = pattern.rstrip("/")
+        if fnmatch.fnmatchcase(base_name, normalized_pattern):
             return True
-    if base_name in IGNORE_DIRS or path in ignored_files:
-        return True
-    if any(base_name.startswith(prefix) for prefix in IGNORE_PREFIXES):
-        return True
+        if fnmatch.fnmatchcase(normalized_path, normalized_pattern):
+            return True
     return False
 
 

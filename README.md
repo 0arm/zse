@@ -139,6 +139,12 @@ zse 1511 explain bad_pun            # any other CSE command works too
 
 The explicit form is `zse run <args...>` — identical behaviour, only useful if your command starts with a word that clashes with a subcommand name.
 
+Uploads automatically skip compiled binaries and common generated output,
+including Rust's `target/`, `build/`, `dist/`, `node_modules/`, object files,
+libraries, and bytecode. Patterns in per-directory `.gitignore` files are also
+used as sync exclusions. Add project-specific rules with
+`--exclude 'path,*.pattern'`.
+
 ### Fetching files from CSE
 
 `zse fetch <args...>` runs a command on the remote and downloads whatever it produces into the local directory. Detected automatically when the second positional is `fetch`:
